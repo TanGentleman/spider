@@ -40,17 +40,19 @@ pub fn normalizeName(name: []const u8, buf: []u8) []const u8 {
     return buf[0..j];
 }
 
-// TODO: Name conflict -- two templates in different folders can normalize to the
-// same name (e.g. features/users/views/index.html and views/users/index.html
-// both -> users_index). For now the dev is responsible for avoiding conflicts.
-// Future fix: detect conflicts in buildIndex() and return an error with a clear
-// message indicating which files conflict.
 pub fn buildIndex(
     io: std.Io,
     allocator: std.mem.Allocator,
     root_dir: []const u8,
 ) !ViewsIndex {
     var entries: std.ArrayList(TemplateEntry) = .empty;
+
+    // Maps normalized name -> path of the first file that claimed that name.
+    // Used to detect two templates in different folders that normalize to the
+    // same name (e.g. features/users/views/index.html and views/users/index.html
+    // both -> users_index). Keys are owned by `entries`, not the map.
+    var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer seen.deinit(allocator);
 
     const cwd = std.Io.Dir.cwd();
     var dir = cwd.openDir(io, root_dir, .{ .iterate = true }) catch {
@@ -78,14 +80,30 @@ pub fn buildIndex(
         const name = generateFieldName(entry.path, &name_buf) catch continue;
         if (name.len == 0) continue;
 
+        const owned_name = try allocator.dupe(u8, name);
         const full_path = try std.fmt.allocPrint(
             allocator,
             "{s}/{s}",
             .{ root_dir, entry.path },
         );
 
+        const gop = try seen.getOrPut(allocator, owned_name);
+        if (gop.found_existing) {
+            std.debug.print(
+                "[spider] WARNING: template name conflict: \"{s}\"\n" ++
+                    "[spider]          first:   {s}\n" ++
+                    "[spider]          ignored: {s}\n" ++
+                    "[spider]          Rename one of the files so c.view() lookups are unambiguous.\n",
+                .{ owned_name, gop.value_ptr.*, full_path },
+            );
+            allocator.free(owned_name);
+            allocator.free(full_path);
+            continue;
+        }
+        gop.value_ptr.* = full_path;
+
         try entries.append(allocator, .{
-            .name = try allocator.dupe(u8, name),
+            .name = owned_name,
             .path = full_path,
         });
         template_count += 1;
@@ -159,4 +177,70 @@ fn generateFieldName(path: []const u8, buffer: []u8) ![]const u8 {
         j += 1;
     }
     return buffer[0..j];
+}
+
+const testing = std.testing;
+
+test "normalizeName replaces slashes with underscores" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("auth_login", normalizeName("auth/login", &buf));
+}
+
+test "normalizeName replaces dashes with underscores" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("site_nav", normalizeName("site-nav", &buf));
+}
+
+test "normalizeName leaves simple names untouched" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("layout", normalizeName("layout", &buf));
+}
+
+test "normalizeName truncates at buffer length" {
+    var buf: [4]u8 = undefined;
+    try testing.expectEqualStrings("auth", normalizeName("auth/login", &buf));
+}
+
+// Cases below mirror the normalization table in README.md ("Template name
+// normalization"). If you change generateFieldName, update both.
+test "generateFieldName: views/ at root collapses dir into name" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("bills_index", try generateFieldName("views/bills/index.html", &buf));
+}
+
+test "generateFieldName: nested feature views become dir_file" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("auth_login", try generateFieldName("features/auth/views/login.html", &buf));
+}
+
+test "generateFieldName: shared/templates/layout keeps bare name" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("layout", try generateFieldName("shared/templates/layout.html", &buf));
+}
+
+test "generateFieldName: shared/templates preserves PascalCase" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("Card", try generateFieldName("shared/templates/Card.html", &buf));
+}
+
+test "generateFieldName: shared/templates replaces dashes" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("site_nav", try generateFieldName("shared/templates/site-nav.html", &buf));
+}
+
+test "generateFieldName: .md extension handled like .html" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("docs_api", try generateFieldName("views/docs/api.md", &buf));
+}
+
+// The conflict scenario documented in buildIndex: two paths in different
+// folders both normalize to "users_index". This is the case the new warning
+// in buildIndex is meant to catch.
+test "generateFieldName: views/users/index and features/users/views/index collide" {
+    var a_buf: [64]u8 = undefined;
+    var b_buf: [64]u8 = undefined;
+    const a = try generateFieldName("views/users/index.html", &a_buf);
+    const b = try generateFieldName("features/users/views/index.html", &b_buf);
+    try testing.expectEqualStrings("users_index", a);
+    try testing.expectEqualStrings("users_index", b);
 }
